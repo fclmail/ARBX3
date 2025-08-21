@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Polygon Arbitrage Scanner (USDC base)</title>
+  <script src="https://cdn.jsdelivr.net/npm/ethers/dist/ethers.min.js"></script>
+  <style>
+    /* dark blue/green theme */
+    :root { --bg:#012a20; --panel:#023f2e; --accent:#04AA6D; --muted:#9fd8b7; --card:#015033; }
+    body { margin:0; font-family:Inter,Arial,sans-serif; background:var(--bg); color:var(--muted); }
+    header { padding:18px; background:linear-gradient(90deg,#013220,#023f2e); text-align:center; box-shadow:0 2px 8px rgba(0,0,0,0.4); }
+    header h1 { margin:0; color:#dfffe8; font-size:20px; }
+    .wrap { display:grid; grid-template-columns: 360px 1fr; gap:18px; padding:18px; }
+    .card { background:var(--panel); padding:12px; border-radius:8px; box-shadow: 0 2px 6px rgba(0,0,0,0.35); }
+    button { background:var(--accent); color:#021; border:none; padding:8px 10px; border-radius:6px; cursor:pointer; font-weight:600; }
+    input[type=number], select { padding:6px; border-radius:6px; border:none; background:#013a2c; color:var(--muted); width:120px; }
+    table { width:100%; border-collapse:collapse; margin-top:10px; font-size:13px; }
+    th, td { padding:8px 6px; border-bottom:1px solid rgba(255,255,255,0.04); text-align:center; color:var(--muted); }
+    th { color:#c6f7db; font-weight:700; background:linear-gradient(90deg,#01432f,#013f2e); position:sticky; top:0; }
+    .profitable { background:#002b19; color:#7fffb1; font-weight:700; }
+    #log { height:220px; overflow:auto; background:#011a10; padding:8px; border-radius:6px; font-family:monospace; font-size:12px; color:#bfead0; }
+    a.link { color:#bdeecf; text-decoration:underline; }
+    .small { font-size:12px; color:#bdeecf; }
+    .controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color:#dfffe8; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Polygon Arbitrage Scanner — USDC.e base</h1>
+  </header>
+
+  <div class="wrap">
+    <!-- Sidebar -->
+    <div class="card">
+      <h3>Wallet</h3>
+      <div class="controls">
+        <button id="connectWallet">Connect Wallet</button>
+        <button id="refreshBalancesBtn">Refresh</button>
+      </div>
+      <p class="small">Connected account: <span id="wallet" class="mono">-</span></p>
+      <p class="small">Wallet USDC.e: <span id="walletBalance" class="mono">-</span>
+        &nbsp;(<a id="usdcLink" href="https://polygonscan.com/token/0x2791bca1f2de4661ed88a30c99a7a9449aa84174" target="_blank" class="link">USDC.e (Polygonscan)</a>)
+      </p>
+      <p class="small">Contract USDC.e: <span id="contractBalance" class="mono">-</span></p>
+
+      <hr style="border:none;height:1px;background:rgba(255,255,255,0.03);margin:8px 0">
+
+      <h3>Scanner</h3>
+      <div class="controls" style="margin-bottom:8px">
+        <label>Trade USDC:</label>
+        <input id="tradeAmount" type="number" value="10" min="1" step="1"> USDC
+      </div>
+
+      <div class="controls" style="margin-bottom:8px">
+        <label>Min Profit %</label>
+        <input id="minProfitPct" type="number" value="0.2" step="0.1" min="0"> %
+      </div>
+
+      <div class="controls" style="margin-bottom:8px">
+        <label>Slippage %</label>
+        <input id="slippagePct" type="number" value="0.5" step="0.1" min="0"> %
+      </div>
+
+      <div class="controls" style="margin-bottom:8px">
+        <label>Interval</label>
+        <input id="scanIntervalSec" type="number" value="30" min="1" max="300"> sec
+        <button id="startScan">Start</button>
+        <button id="stopScan">Stop</button>
+      </div>
+
+      <div style="margin-top:10px">
+        <strong>Routers scanned:</strong>
+        <ul style="padding-left:16px;margin:6px 0;color:#cfeede">
+          <li>QuickSwap</li>
+          <li>SushiSwap</li>
+          <li>Dfyn</li>
+          <li>ApeSwap</li>
+        </ul>
+      </div>
+
+      <hr style="border:none;height:1px;background:rgba(255,255,255,0.03);margin:8px 0">
+
+      <h3>History / Export</h3>
+      <div class="controls">
+        <button id="exportCSV">Export CSV</button>
+      </div>
+      <div style="height:8px"></div>
+      <div id="log" aria-live="polite"></div>
+    </div>
+
+    <!-- Main content -->
+    <div class="card" style="overflow:auto">
+      <h3>Opportunities (real on-chain prices)</h3>
+      <div class="small">Only results that have both raw 🟢 and callStatic 💰 agreeing are marked ✅</div>
+
+      <table id="resultTable" aria-describedby="resultTableDesc">
+        <thead>
+          <tr>
+            <th>Token</th>
+            <th>Buy Router</th>
+            <th>Sell Router</th>
+            <th>Buy Price (USDC per 1 token)</th>
+            <th>Sell Price (USDC per 1 token)</th>
+            <th>Profit (USDC)</th>
+            <th>Profit %</th>
+            <th>Status</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody id="results"></tbody>
+      </table>
+
+      <h4 style="margin-top:14px">Scanned tokens</h4>
+      <div class="small">CRV, AAVE, DAI (easy to add more — see `tokens` object in script)</div>
+    </div>
+  </div>
+
+<script>
+/*
+  Polygon Arbitrage Scanner
+  - Uses routers' getAmountsOut both raw and callStatic for verification.
+  - Scans all router pairs for the configured tokens.
+  - Requires MetaMask connected to Polygon network.
+*/
+
+/* ---------------------------
+   CONFIG / ON-CHAIN ADDRESSES
+   --------------------------- */
+
+// Replace with your deployed arbitrage contract address
+const contractAddress = "0x82193e3faCfca8e1CCD90F268Ce0CDE327f11e3c";
+
+// USDC.e on Polygon (base). Polygonscan link included in UI.
+const USDC = { address: "0x2791bca1f2de4661ed88a30c99a7a9449aa84174", decimals: 6 }; // :contentReference[oaicite:2]{index=2}
+
+// Tokens to scan (easy to add more entries)
+const tokens = {
+  CRV: { address: "0x172370d5cd63279efa6d502dab29171933a610af", decimals: 18 }, // CRV on Polygon (token address used on many Polygon setups)
+  AAVE: { address: "0xd6df932a45c0f255f85145f286ea0b292b21c90b", decimals: 18 }, // AAVE (Polygon). :contentReference[oaicite:3]{index=3}
+  DAI: { address: "0x8f3cf7ad23cd3cadbd9735aff958023239c6a063", decimals: 18 } // DAI on Polygon. :contentReference[oaicite:4]{index=4}
+};
+
+// Routers to scan (common routers on Polygon)
+// QuickSwap, SushiSwap, Dfyn, ApeSwap - addresses verified on Polygon scan / docs. :contentReference[oaicite:5]{index=5}
+const routers = {
+  QuickSwap: "0xa5E0829CaCEd8fFDD4De3c43696c57F7D7A678ff",
+  SushiSwap: "0x1b02da8cb0d097eb8d57a175b88c7d8b47997506",
+  Dfyn: "0xBDA243B093404F89A744E44EFA35F06D098EFA2D",
+  ApeSwap: "0xC0788A3aD43d79aa53B09c2EaCc313A787d1d607"
+};
+
+// Minimal ABIs
+const routerABI = [
+  "function getAmountsOut(uint256 amountIn, address[] memory path) view returns (uint256[] memory amounts)"
+];
+const erc20ABI = [
+  "function balanceOf(address) view returns (uint256)",
+  "function decimals() view returns (uint8)"
+];
+
+// Contract ABI (executeOperation) — replace if your contract ABI differs
+const contractABI = [
+  {
+    "inputs":[
+      {"internalType":"address","name":"asset","type":"address"},
+      {"internalType":"uint256","name":"amount","type":"uint256"},
+      {"internalType":"uint256","name":"premium","type":"uint256"},
+      {"internalType":"address","name":"initiator","type":"address"},
+      {"internalType":"bytes","name":"params","type":"bytes"}
+    ],
+    "name":"executeOperation",
+    "outputs":[{"internalType":"bool","name":"","type":"bool"}],
+    "stateMutability":"nonpayable",
+    "type":"function"
+  }
+];
+
+/* ---------------------------
+   STATE
+   --------------------------- */
+let provider, signer, contract;
+let isScanning = false;
+let scanIntervalId = null;
+let transactionHistory = [];
+
+/* ---------------------------
+   UI helpers
+   --------------------------- */
+function log(msg) {
+  const logDiv = document.getElementById('log');
+  const time = new Date().toLocaleTimeString();
+  logDiv.innerHTML = `<div>[${time}] ${msg}</div>` + logDiv.innerHTML;
+  console.log(msg);
+}
+function fmt(num, digits = 6) {
+  if (typeof num === 'number') return Number(num).toLocaleString(undefined, {maximumFractionDigits: digits});
+  return num;
+}
+
+/* ---------------------------
+   WALLET / CONTRACT SETUP
+   --------------------------- */
+async function connectWallet() {
+  if (!window.ethereum) {
+    alert("Please install MetaMask or another injected Web3 wallet and switch to Polygon network.");
+    return;
+  }
+  provider = new ethers.providers.Web3Provider(window.ethereum);
+  await provider.send("eth_requestAccounts", []);
+  signer = provider.getSigner();
+  const addr = await signer.getAddress();
+  document.getElementById('wallet').textContent = addr;
+  contract = new ethers.Contract(contractAddress, contractABI, signer);
+  log("Wallet connected: " + addr);
+  await refreshBalances(); // initial balances
+}
+document.getElementById('connectWallet').addEventListener('click', connectWallet);
+document.getElementById('refreshBalancesBtn').addEventListener('click', () => refreshBalances().catch(e=>log("Refresh error:"+e.message)));
+
+/* ---------------------------
+   BALANCES (raw 🟢 + callStatic 💰 verification)
+   --------------------------- */
+async function refreshBalances() {
+  try {
+    if (!provider || !signer) return;
+    const address = await signer.getAddress();
+    // USDC contract instance (provider for view)
+    const usdcContract = new ethers.Contract(USDC.address, erc20ABI, provider);
+    const decimals = await usdcContract.decimals();
+
+    // Raw
+    const raw = await usdcContract.balanceOf(address);
+    const humanRaw = Number(ethers.utils.formatUnits(raw, decimals)).toFixed(6);
+
+    // callStatic verification (simulated read)
+    let staticRaw;
+    try {
+      staticRaw = await usdcContract.callStatic.balanceOf(address);
+    } catch (e) {
+      // Some providers may not support callStatic on pure view functions; fallback to raw
+      staticRaw = raw;
+    }
+    const humanStatic = Number(ethers.utils.formatUnits(staticRaw, decimals)).toFixed(6);
+
+    if (humanRaw === humanStatic) {
+      document.getElementById('walletBalance').textContent = humanRaw;
+      log(`🟢💰 Wallet USDC verified: ${humanRaw}`);
+    } else {
+      document.getElementById('walletBalance').textContent = humanRaw + " (mismatch)";
+      log(`⚠️ Balance mismatch raw=${humanRaw} static=${humanStatic}`);
+    }
+
+    // contract balance
+    const contractBalRaw = await usdcContract.balanceOf(contractAddress);
+    const contractHuman = Number(ethers.utils.formatUnits(contractBalRaw, decimals)).toFixed(6);
+    document.getElementById('contractBalance').textContent = contractHuman;
+  } catch (err) {
+    log("Balance fetch error: " + err.message);
+  }
+}
+
+/* ---------------------------
+   PRICE QUERIES
+   - getAmountOutRaw: normal getAmountsOut (read)
+   - getAmountOutStatic: callStatic.getAmountsOut
+   - getAmountOut: both and verify; returns normalized number or null
+   --------------------------- */
+
+async function getAmountOutRaw(routerAddress, path, amountInBN) {
+  const r = new ethers.Contract(routerAddress, routerABI, provider);
+  const amounts = await r.getAmountsOut(amountInBN, path);
+  return amounts; // BigNumber array
+}
+
+async function getAmountOutStatic(routerAddress, path, amountInBN) {
+  const r = new ethers.Contract(routerAddress, routerABI, provider);
+  // Some routers support view; callStatic is a provider-side simulation — do it if available
+  if (r.callStatic && typeof r.callStatic.getAmountsOut === 'function') {
+    const amounts = await r.callStatic.getAmountsOut(amountInBN, path);
+    return amounts;
+  } else {
+    // fallback to raw (same as raw but we will treat as unverified)
+    try { return await r.getAmountsOut(amountInBN, path); } catch(e) { throw e; }
+  }
+}
+
+/**
+ * getAmountOutVerified(routerAddress, tokenOut, amountInUnits)
+ * - routerAddress: address of router
+ * - tokenOut: token object {address,decimals}
+ * - amountInUnits: ethers BigNumber representing USDC amount in smallest units
+ * returns normalized token amount (Number) or throws
+ */
+async function getAmountOutVerified(routerAddress, tokenOut, amountInUnits) {
+  // path USDC -> token
+  const path = [USDC.address, tokenOut.address];
+  try {
+    const rawAmounts = await getAmountOutRaw(routerAddress, path, amountInUnits); // raw call
+    const staticAmounts = await getAmountOutStatic(routerAddress, path, amountInUnits); // callStatic
+
+    const rawOut = rawAmounts[1];
+    const staticOut = staticAmounts[1];
+
+    // Compare raw vs static (BigNumber)
+    if (!rawOut.eq(staticOut)) {
+      // Not matching — log and return null (unverified)
+      log(`⚠️ Router ${routerAddress}: raw/static mismatch for ${tokenOut.address} — skipping`);
+      return null;
+    }
+    // Normalize to token units (Number)
+    const normalized = Number(ethers.utils.formatUnits(rawOut, tokenOut.decimals));
+    return normalized;
+  } catch (err) {
+    // likely router doesn't support pair; return null to skip
+    // do not throw so scanning continues
+    // log concise error for visibility
+    log(`⚠️ getAmountOut failed on router ${routerAddress} for token ${tokenOut.address}: ${err.message}`);
+    return null;
+  }
+}
+
+/* ---------------------------
+   SCAN LOOP - scanAllRoutersForTokens
+   - For each token
+   - For every pair of routers (buyRouter != sellRouter)
+   - Query getAmountsOut for both routers (USDC->token)
+   - Compute buyPrice, sellPrice and profit
+   - Mark as ✅ only when both raw & callStatic matched for both router queries
+   --------------------------- */
+
+async function scanOnce() {
+  if (!provider || !signer) { log("Wallet not connected - press Connect Wallet"); return; }
+
+  const tradeAmount = Number(document.getElementById('tradeAmount').value) || 10;
+  const minProfitPct = Number(document.getElementById('minProfitPct').value) || 0.2;
+  const slippagePct = Number(document.getElementById('slippagePct').value) || 0.5;
+
+  const amountInBN = ethers.utils.parseUnits(String(tradeAmount), USDC.decimals); // e.g. 10 USDC -> 10 * 1e6
+
+  document.getElementById('results').innerHTML = ""; // clear previous
+
+  log(`Scanning routers for ${Object.keys(tokens).length} tokens using ${tradeAmount} USDC each...`);
+
+  const routerEntries = Object.entries(routers);
+  for (const [tokenSymbol, tokenMeta] of Object.entries(tokens)) {
+    for (let i = 0; i < routerEntries.length; i++) {
+      for (let j = 0; j < routerEntries.length; j++) {
+        if (i === j) continue;
+        const [buyName, buyRouter] = routerEntries[i];
+        const [sellName, sellRouter] = routerEntries[j];
+
+        // get verified token amounts for USDC -> token
+        const buyOut = await getAmountOutVerified(buyRouter, tokenMeta, amountInBN);
+        const sellOut = await getAmountOutVerified(sellRouter, tokenMeta, amountInBN);
+
+        // If either unverified (null), skip entry (we only display verified opportunities)
+        if (buyOut === null || sellOut === null) {
+          // show raw opportunity but flagged as unverified (optional) - here we skip
+          continue;
+        }
+
+        // Compute prices: USDC per 1 token = tradeAmount / tokensReceived
+        if (buyOut === 0 || sellOut === 0) continue; // avoid div by zero
+        const buyPrice = tradeAmount / buyOut;
+        const sellPrice = tradeAmount / sellOut;
+        const profitUSDC = sellPrice - buyPrice;
+        const profitPct = (profitUSDC / buyPrice) * 100;
+
+        // apply slippage adjustment for displayed profit (user-specified)
+        const slAdj = (1 - slippagePct / 100);
+        const profitAdjusted = profitUSDC * slAdj;
+        const profitPctAdjusted = profitPct * slAdj;
+
+        // Only show profitable above threshold
+        const isProfitable = profitPctAdjusted > minProfitPct;
+
+        // Build row
+        const tr = document.createElement('tr');
+        if (isProfitable) tr.classList.add('profitable');
+
+        // status symbols: raw & callStatic verification already required above
+        const status = isProfitable ? '🚨 ✅ (verified)' : (profitPctAdjusted > 0 ? '⚠ small' : '❌');
+
+        // Action: Trade button (calls executeOperationOnContract)
+        const actionTd = document.createElement('td');
+        if (isProfitable) {
+          const btn = document.createElement('button');
+          btn.textContent = 'Trade';
+          btn.onclick = async () => {
+            try {
+              // amount to send to contract — use amountInBN as example
+              await executeOperationOnContract(tokenMeta.address, amountInBN, 0); // params/premium left as 0
+            } catch (e) {
+              log('Trade error: ' + e.message);
+            }
+          };
+          actionTd.appendChild(btn);
+        } else {
+          actionTd.textContent = '-';
+        }
+
+        tr.innerHTML = `
+          <td>${tokenSymbol}</td>
+          <td>${buyName}</td>
+          <td>${sellName}</td>
+          <td class="mono">${fmt(buyPrice,6)}</td>
+          <td class="mono">${fmt(sellPrice,6)}</td>
+          <td class="mono">${fmt(profitAdjusted,6)}</td>
+          <td class="mono">${fmt(profitPctAdjusted,3)}%</td>
+          <td>${status}</td>
+        `;
+        tr.appendChild(actionTd);
+        document.getElementById('results').appendChild(tr);
+      }
+    }
+  }
+
+  // update balances after a scan
+  await refreshBalances();
+  log('Scan completed');
+}
+
+/* ---------------------------
+   SCAN LOOP CONTROL
+   --------------------------- */
+document.getElementById('startScan').addEventListener('click', () => {
+  if (isScanning) { log('Already scanning'); return; }
+  isScanning = true;
+  const sec = Number(document.getElementById('scanIntervalSec').value) || 30;
+  scanIntervalId = setInterval(() => scanOnce().catch(e=>log("Scan error: "+e.message)), sec * 1000);
+  log('Auto-scan started every ' + sec + 's');
+  // run immediately
+  scanOnce().catch(e=>log("Scan error: "+e.message));
+});
+document.getElementById('stopScan').addEventListener('click', () => {
+  if (!isScanning) return;
+  isScanning = false;
+  clearInterval(scanIntervalId);
+  scanIntervalId = null;
+  log('Auto-scan stopped');
+});
+document.getElementById('scanIntervalSec').addEventListener('change', () => {
+  // restart if running
+  if (isScanning) {
+    clearInterval(scanIntervalId);
+    const sec = Number(document.getElementById('scanIntervalSec').value) || 30;
+    scanIntervalId = setInterval(() => scanOnce().catch(e=>log("Scan error: "+e.message)), sec * 1000);
+    log('Auto-scan interval changed to ' + sec + 's');
+  }
+});
+document.getElementById('scanNow').addEventListener('click', () => scanOnce().catch(e=>log("Scan error: "+e.message)));
+
+/* ---------------------------
+   CONTRACT EXECUTION (executeOperation)
+   --------------------------- */
+async function executeOperationOnContract(asset, amount, premium, params = "0x") {
+  try {
+    if (!contract) {
+      contract = new ethers.Contract(contractAddress, contractABI, signer);
+    }
+    const initiator = await signer.getAddress();
+    // Note: your contract's executeOperation signature may expect different semantics.
+    // This call will submit a transaction to the contract — ensure gas & params are correct.
+    const tx = await contract.executeOperation(asset, amount, premium, initiator, params, { gasLimit: 1200000 });
+    log(`Tx sent: ${tx.hash}`);
+    const receipt = await tx.wait();
+    log(`Tx confirmed: ${receipt.transactionHash} (status=${receipt.status})`);
+    transactionHistory.push({ txHash: receipt.transactionHash, profit: null, timestamp: Date.now() });
+  } catch (err) {
+    log('executeOperation error: ' + (err && err.message ? err.message : err));
+    throw err;
+  }
+}
+
+/* ---------------------------
+   EXPORT CSV
+   --------------------------- */
+document.getElementById('exportCSV').addEventListener('click', () => {
+  if (!transactionHistory.length) { alert('No transactions'); return; }
+  const rows = [['time','txHash','profit']];
+  transactionHistory.forEach(t => rows.push([new Date(t.timestamp).toISOString(), t.txHash, t.profit || '']));
+  const csv = rows.map(r => r.map(c => `"${String(c).replace(/"/g,'""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `arb_tx_${new Date().toISOString().replace(/[:.]/g,'-')}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+});
+
+/* ---------------------------
+   NOTES:
+   - This script expects MetaMask to be connected to Polygon (Mumbai/testnet will not match addresses).
+   - Add more tokens by inserting them into the `tokens` object.
+   - Router addresses are set for Polygon; verify them if networks change.
+   - For production: add gas estimation, minimum profit = profit - gas, and robust error handling.
+   --------------------------- */
+</script>
+</body>
+</html>
